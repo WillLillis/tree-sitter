@@ -325,7 +325,7 @@ impl NfaBuilder {
                     self.null_rule = Some(id);
                 }
                 for c in s.chars().rev() {
-                    self.push_advance(CharacterSet::from_char(c), next_state_id);
+                    self.push_advance(&CharacterSet::from_char(c), next_state_id);
                     next_state_id = self.nfa.last_state_id();
                 }
                 Ok(!s.is_empty())
@@ -416,7 +416,7 @@ impl NfaBuilder {
                     if character == '\0' {
                         self.pattern_matches_null = true;
                     }
-                    self.push_advance(CharacterSet::from_char(character), next_state_id);
+                    self.push_advance(&CharacterSet::from_char(character), next_state_id);
                     next_state_id = self.nfa.last_state_id();
                 }
 
@@ -429,7 +429,7 @@ impl NfaBuilder {
                         chars = chars.add_range(c.start(), c.end());
                     }
                     self.note_null_only_class(&chars);
-                    self.push_advance(chars, next_state_id);
+                    self.push_advance(&chars, next_state_id);
                     Ok(true)
                 }
                 // Byte classes only come from non-Unicode `(?-u:...)` groups, which
@@ -450,7 +450,7 @@ impl NfaBuilder {
                         chars = chars.add_range(c.start().into(), c.end().into());
                     }
                     self.note_null_only_class(&chars);
-                    self.push_advance(chars, next_state_id);
+                    self.push_advance(&chars, next_state_id);
                     Ok(true)
                 }
             },
@@ -582,8 +582,9 @@ impl NfaBuilder {
         }
     }
 
-    fn push_advance(&mut self, chars: CharacterSet, state_id: NfaStateId) {
+    fn push_advance(&mut self, chars: &CharacterSet, state_id: NfaStateId) {
         let precedence = *self.precedence_stack.last().unwrap();
+        let chars = self.nfa.char_sets.intern(chars);
         self.nfa.states.push(NfaState::Advance {
             chars,
             state_id,
@@ -611,6 +612,7 @@ mod tests {
     fn simulate_nfa<'a>(grammar: &'a LexicalGrammar, s: &'a str) -> Option<(usize, &'a str)> {
         let start_states = grammar.variables.iter().map(|v| v.start_state).collect();
         let mut cursor = NfaCursor::new(&grammar.nfa, start_states);
+        let mut char_sets = grammar.nfa.char_sets.clone();
 
         let mut result = None;
         let mut result_precedence = i32::MIN;
@@ -627,11 +629,9 @@ mod tests {
                 states,
                 is_separator,
                 ..
-            }) = cursor
-                .transitions()
-                .into_iter()
-                .find(|t| t.characters.contains(c) && t.precedence >= result_precedence)
-            {
+            }) = cursor.transitions(&mut char_sets).into_iter().find(|t| {
+                char_sets.get(t.characters).contains(c) && t.precedence >= result_precedence
+            }) {
                 cursor.reset(states);
                 end_char += c.len_utf8();
                 if is_separator {
