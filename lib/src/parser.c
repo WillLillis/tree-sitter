@@ -50,6 +50,8 @@ static const uint32_t MAX_SUMMARY_DEPTH = 16;
 static const uint32_t MAX_COST_DIFFERENCE = 18 * ERROR_COST_PER_SKIPPED_TREE;
 static const uint32_t OP_COUNT_PER_PARSER_CALLBACK_CHECK = 100;
 
+#define CONDENSE_STATUS_CACHE_SIZE 64
+
 typedef struct {
   Subtree token;
   Subtree last_external_token;
@@ -2021,9 +2023,10 @@ static bool ts_parser__advance(
   }
 }
 
-static uint32_t ts_parser__condense_stack(TSParser *self) {
+static TS_NOINLINE uint32_t ts_parser__condense_stack_multi(TSParser *self) {
   bool made_changes = false;
   uint32_t min_error_cost = UINT32_MAX;
+  ErrorStatus statuses[CONDENSE_STATUS_CACHE_SIZE] TS_UNINITIALIZED;
   for (StackVersion i = 0; i < ts_stack_version_count(self->stack); i++) {
     // Prune any versions that have been marked for removal.
     if (ts_stack_is_halted(self->stack, i)) {
@@ -2035,6 +2038,7 @@ static uint32_t ts_parser__condense_stack(TSParser *self) {
     // Keep track of the minimum error cost of any stack version so
     // that it can be returned.
     ErrorStatus status_i = ts_parser__version_status(self, i);
+    if (i < CONDENSE_STATUS_CACHE_SIZE) statuses[i] = status_i;
     if (!status_i.is_in_error && status_i.cost < min_error_cost) {
       min_error_cost = status_i.cost;
     }
@@ -2043,7 +2047,9 @@ static uint32_t ts_parser__condense_stack(TSParser *self) {
     // are clearly worse than another version. Ensure that the versions
     // are ordered from most promising to least promising.
     for (StackVersion j = 0; j < i; j++) {
-      ErrorStatus status_j = ts_parser__version_status(self, j);
+      ErrorStatus status_j = j < CONDENSE_STATUS_CACHE_SIZE
+        ? statuses[j]
+        : ts_parser__version_status(self, j);
 
       switch (ts_parser__compare_versions(self, status_j, status_i)) {
         case ErrorComparisonTakeLeft:
@@ -2057,6 +2063,7 @@ static uint32_t ts_parser__condense_stack(TSParser *self) {
         case ErrorComparisonNone:
           if (ts_stack_merge(self->stack, j, i)) {
             made_changes = true;
+            if (j < CONDENSE_STATUS_CACHE_SIZE) statuses[j] = ts_parser__version_status(self, j);
             i--;
             j = i;
           }
@@ -2065,16 +2072,32 @@ static uint32_t ts_parser__condense_stack(TSParser *self) {
         case ErrorComparisonPreferRight:
           made_changes = true;
           if (ts_stack_merge(self->stack, j, i)) {
+            if (j < CONDENSE_STATUS_CACHE_SIZE) statuses[j] = ts_parser__version_status(self, j);
             i--;
             j = i;
           } else {
             ts_stack_swap_versions(self->stack, i, j);
+            if (j < CONDENSE_STATUS_CACHE_SIZE) statuses[j] = status_i;
+            if (i < CONDENSE_STATUS_CACHE_SIZE) statuses[i] = status_j;
+            status_i = status_j;
           }
           break;
 
         case ErrorComparisonTakeRight:
           made_changes = true;
           ts_stack_remove_version(self->stack, j);
+          if (j < CONDENSE_STATUS_CACHE_SIZE) {
+            uint32_t limit = i < CONDENSE_STATUS_CACHE_SIZE ? i : CONDENSE_STATUS_CACHE_SIZE;
+            if (j + 1 < limit) {
+              memmove(&statuses[j], &statuses[j + 1], (limit - j - 1) * sizeof(ErrorStatus));
+            }
+            if (i <= CONDENSE_STATUS_CACHE_SIZE) {
+              statuses[i - 1] = status_i;
+            } else {
+              statuses[CONDENSE_STATUS_CACHE_SIZE - 1] =
+                ts_parser__version_status(self, CONDENSE_STATUS_CACHE_SIZE - 1);
+            }
+          }
           i--;
           j--;
           break;
@@ -2084,8 +2107,10 @@ static uint32_t ts_parser__condense_stack(TSParser *self) {
 
   // Enforce a hard upper bound on the number of stack versions by
   // discarding the least promising versions.
-  while (ts_stack_version_count(self->stack) > MAX_VERSION_COUNT) {
-    ts_stack_remove_version(self->stack, MAX_VERSION_COUNT);
+  uint32_t version_count = ts_stack_version_count(self->stack);
+  while (version_count > MAX_VERSION_COUNT) {
+    version_count--;
+    ts_stack_remove_version(self->stack, version_count);
     made_changes = true;
   }
 
@@ -2120,6 +2145,15 @@ static uint32_t ts_parser__condense_stack(TSParser *self) {
   }
 
   return min_error_cost;
+}
+
+static uint32_t ts_parser__condense_stack(TSParser *self) {
+  if (ts_stack_version_count(self->stack) == 1 && ts_stack_is_active(self->stack, 0)) {
+    return ts_stack_state(self->stack, 0) == ERROR_STATE
+      ? UINT32_MAX
+      : ts_stack_error_cost(self->stack, 0);
+  }
+  return ts_parser__condense_stack_multi(self);
 }
 
 static bool ts_parser__balance_subtree(TSParser *self) {
