@@ -10,7 +10,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define MAX_LINK_COUNT 8
+#define INLINE_LINK_COUNT 8
+#define MAX_LINK_COUNT 16
+#define MAX_OVERFLOW_LINK_COUNT (MAX_LINK_COUNT - (INLINE_LINK_COUNT - 1))
 #define MAX_NODE_POOL_SIZE 50
 #define MAX_ITERATOR_COUNT 64
 #define STACK_MERGE_MAX_ZERO_WIDTH_STEPS 4
@@ -24,6 +26,11 @@ typedef struct {
   Subtree subtree;
 } StackLink;
 
+typedef struct {
+  uint16_t pending_links;
+  StackLink links[MAX_OVERFLOW_LINK_COUNT];
+} StackLinkOverflow;
+
 struct StackNode {
   TSStateId state;
   uint8_t link_count;
@@ -33,13 +40,26 @@ struct StackNode {
   uint32_t error_cost;
   uint32_t node_count;
   int32_t dynamic_precedence;
-  StackLink links[MAX_LINK_COUNT];
+  StackLink links[INLINE_LINK_COUNT - 1];
+  union {
+    StackLink last_inline;
+    StackLinkOverflow *overflow;
+  } tail;
 };
 
-_Static_assert(MAX_LINK_COUNT <= 8, "StackNode.pending_links is an 8 bit bitmask");
+_Static_assert(INLINE_LINK_COUNT <= 8, "StackNode.pending_links is an 8-bit bitmask");
+_Static_assert(MAX_OVERFLOW_LINK_COUNT <= 16, "StackLinkOverflow.pending_links is a 16-bit bitmask");
+
+static inline StackLink *stack_node_link_at(StackNode *node, uint32_t index) {
+  if (index < INLINE_LINK_COUNT - 1) return &node->links[index];
+  if (node->link_count <= INLINE_LINK_COUNT) return &node->tail.last_inline;
+  return &node->tail.overflow->links[index - (INLINE_LINK_COUNT - 1)];
+}
 
 static inline bool stack_node_link_is_pending(const StackNode *node, uint32_t index) {
-  return (node->pending_links >> index) & 1;
+  if (index < INLINE_LINK_COUNT - 1) return (node->pending_links >> index) & 1;
+  if (node->link_count <= INLINE_LINK_COUNT) return (node->pending_links >> (INLINE_LINK_COUNT - 1)) & 1;
+  return (node->tail.overflow->pending_links >> (index - (INLINE_LINK_COUNT - 1))) & 1;
 }
 
 typedef struct {
@@ -112,10 +132,15 @@ recur:
 
   StackNode *first_predecessor = NULL;
   if (self->link_count > 0) {
-    for (uint32_t i = self->link_count - 1; i > 0; i--) {
-      StackLink link = self->links[i];
-      if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
-      stack_node_release(link.node, pool, subtree_pool);
+    if (TS_UNLIKELY(self->link_count > 1)) {
+      for (uint32_t i = self->link_count - 1; i > 0; i--) {
+        StackLink link = *stack_node_link_at(self, i);
+        if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
+        stack_node_release(link.node, pool, subtree_pool);
+      }
+      if (TS_UNLIKELY(self->link_count > INLINE_LINK_COUNT)) {
+        ts_free(self->tail.overflow);
+      }
     }
     StackLink link = self->links[0];
     if (link.subtree.ptr) ts_subtree_release(subtree_pool, link.subtree);
@@ -312,7 +337,7 @@ static StackNode *stack_node_add_link(
   if (link.node == self) return NULL;
 
   for (uint32_t i = 0; i < self->link_count; i++) {
-    StackLink *existing_link = &self->links[i];
+    StackLink *existing_link = stack_node_link_at(self, i);
     if (stack__subtree_is_equivalent(existing_link->subtree, link.subtree)) {
       // In general, we preserve ambiguities until they are removed from the stack
       // during a pop operation where multiple paths lead to the same node. But in
@@ -363,13 +388,33 @@ static StackNode *stack_node_add_link(
     }
   }
 
-  if (self->link_count == MAX_LINK_COUNT) return NULL;
+  uint32_t max_links = self->state == ERROR_STATE ? INLINE_LINK_COUNT : MAX_LINK_COUNT;
+  if (self->link_count >= max_links) return NULL;
 
   stack_node_retain(link.node);
   uint32_t node_count = link.node->node_count;
   int32_t dynamic_precedence = link.node->dynamic_precedence;
-  if (is_pending) self->pending_links |= (uint8_t)(1u << self->link_count);
-  self->links[self->link_count++] = link;
+  if (self->link_count < INLINE_LINK_COUNT - 1) {
+    if (is_pending) self->pending_links |= (uint8_t)(1u << self->link_count);
+    self->links[self->link_count++] = link;
+  } else if (self->link_count == INLINE_LINK_COUNT - 1) {
+    if (is_pending) self->pending_links |= (uint8_t)(1u << (INLINE_LINK_COUNT - 1));
+    self->tail.last_inline = link;
+    self->link_count++;
+  } else {
+    uint32_t overflow_index = self->link_count - (INLINE_LINK_COUNT - 1);
+    if (self->link_count == INLINE_LINK_COUNT) {
+      StackLinkOverflow *overflow = ts_malloc(sizeof(StackLinkOverflow));
+      overflow->pending_links = (self->pending_links >> (INLINE_LINK_COUNT - 1)) & 1u;
+      overflow->links[0] = self->tail.last_inline;
+      self->tail.overflow = overflow;
+    }
+    if (is_pending) {
+      self->tail.overflow->pending_links |= (uint16_t)(1u << overflow_index);
+    }
+    self->tail.overflow->links[overflow_index] = link;
+    self->link_count++;
+  }
 
   if (link.subtree.ptr) {
     ts_subtree_retain(link.subtree);
@@ -413,7 +458,7 @@ static TS_COLD void stack_merge_nodes_branching(
     StackNodePair children[MAX_LINK_COUNT] TS_UNINITIALIZED;
     uint32_t child_count = 0;
     for (uint32_t i = 0; i < pair.merged_node->link_count; i++) {
-      StackLink link = pair.merged_node->links[i];
+      StackLink link = *stack_node_link_at(pair.merged_node, i);
       bool link_is_pending = stack_node_link_is_pending(pair.merged_node, i);
       StackNode *target = stack_node_add_link(pair.node, link, link_is_pending, subtree_pool);
       if (target) {
@@ -455,7 +500,7 @@ static void stack_merge_nodes(
     uint32_t extra_pair_count = 0;
 
     for (uint32_t i = 0; i < merged_node->link_count; i++) {
-      StackLink link = merged_node->links[i];
+      StackLink link = *stack_node_link_at(merged_node, i);
       bool link_is_pending = stack_node_link_is_pending(merged_node, i);
       StackNode *target = stack_node_add_link(node, link, link_is_pending, subtree_pool);
       if (!target) continue;
@@ -621,7 +666,7 @@ static StackSliceArray stack__iter(
           next_iterator = array_back(&self->iterators);
           ts_subtree_array_copy(next_iterator->subtrees, &next_iterator->subtrees);
         }
-        StackLink link = node->links[link_index];
+        StackLink link = *stack_node_link_at(node, link_index);
 
         next_iterator->node = link.node;
         if (link.subtree.ptr) {
@@ -864,7 +909,8 @@ static inline TS_ALWAYS_INLINE StackAction pop_error_callback(void *payload, con
 SubtreeArray ts_stack_pop_error(Stack *self, StackVersion version) {
   StackNode *node = array_get(&self->heads, version)->node;
   for (uint32_t i = 0; i < node->link_count; i++) {
-    if (node->links[i].subtree.ptr && ts_subtree_is_error(node->links[i].subtree)) {
+    StackLink *link = stack_node_link_at(node, i);
+    if (link->subtree.ptr && ts_subtree_is_error(link->subtree)) {
       bool found_error = false;
       StackSliceArray pop = stack__iter(self, version, pop_error_callback, &found_error, 1);
       if (pop.size > 0) {
@@ -1154,7 +1200,7 @@ bool ts_stack_print_dot_graph(Stack *self, const TSLanguage *language, FILE *f) 
       );
 
       for (uint32_t j = 0; j < node->link_count; j++) {
-        StackLink link = node->links[j];
+        StackLink link = *stack_node_link_at(node, j);
         fprintf(f, "node_%p -> node_%p [", (void *)node, (void *)link.node);
         if (stack_node_link_is_pending(node, j)) fprintf(f, "style=dashed ");
         if (link.subtree.ptr && ts_subtree_extra(link.subtree)) fprintf(f, "fontcolor=gray ");
