@@ -3457,3 +3457,153 @@ fn test_ambiguous_stack_merge_deep() {
 
     handle.join().unwrap();
 }
+
+#[test]
+fn test_parsing_high_version_count_ambiguity() {
+    const BRANCHES: usize = 16;
+
+    let branch_choices = (0..BRANCHES)
+        .map(|i| format!(r#"{{ "type": "SYMBOL", "name": "b{i}" }}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix_conflicts = (0..BRANCHES)
+        .map(|i| format!(r#""p{i}""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let branch_rules = (0..BRANCHES)
+        .map(|i| {
+            format!(
+                r#""p{i}": {{ "type": "STRING", "value": "x" }},
+                       "b{i}": {{
+                           "type": "SEQ",
+                           "members": [
+                               {{ "type": "SYMBOL", "name": "p{i}" }},
+                               {{ "type": "STRING", "value": "y" }},
+                               {{ "type": "STRING", "value": "y" }},
+                               {{ "type": "STRING", "value": "t{i}" }}
+                           ]
+                       }}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+
+    let grammar_json = format!(
+        r#"{{
+                "name": "high_version_count_ambiguity",
+                "extras": [{{ "type": "PATTERN", "value": "\\s" }}],
+                "conflicts": [[{prefix_conflicts}]],
+                "rules": {{
+                    "source_file": {{
+                        "type": "REPEAT1",
+                        "content": {{ "type": "SYMBOL", "name": "stmt" }}
+                    }},
+                    "stmt": {{
+                        "type": "SEQ",
+                        "members": [
+                            {{ "type": "CHOICE", "members": [{branch_choices}] }},
+                            {{ "type": "STRING", "value": ";" }}
+                        ]
+                    }},
+                    {branch_rules}
+                }}
+            }}"#
+    );
+
+    let (parser_name, parser_code) = generate_parser(&grammar_json).unwrap();
+    let language = get_test_language(&parser_name, &parser_code, None);
+
+    allocations::record(|| {
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+
+        for i in 0..BRANCHES {
+            let clean = parser.parse(format!("x y y t{i};"), None).unwrap();
+            assert!(!clean.root_node().has_error());
+            assert_eq!(
+                clean.root_node().to_sexp(),
+                format!("(source_file (stmt (b{i} (p{i}))))")
+            );
+
+            // After an earlier recovered error, active versions tied at `min_error_cost` should
+            // still get the full active version cap.
+            let after_err = parser
+                .parse(format!("x y y t0; ! x y y t{i};"), None)
+                .unwrap();
+            let root = after_err.root_node();
+            assert!(root.has_error());
+            let last = root
+                .named_child(u32::try_from(root.named_child_count() - 1).unwrap())
+                .unwrap();
+            assert!(!last.has_error());
+            assert_eq!(last.to_sexp(), format!("(stmt (b{i} (p{i})))"));
+        }
+    });
+}
+
+#[test]
+fn test_parsing_high_version_count_shared_merge() {
+    const BRANCHES: usize = 16;
+
+    let branch_choices = (0..BRANCHES)
+        .map(|i| format!(r#"{{ "type": "SYMBOL", "name": "b{i}" }}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix_conflicts = (0..BRANCHES)
+        .map(|i| format!(r#""p{i}""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let branch_rules = (0..BRANCHES)
+        .map(|i| {
+            format!(
+                r#""p{i}": {{ "type": "STRING", "value": "x" }},
+                       "b{i}": {{
+                           "type": "SEQ",
+                           "members": [
+                               {{ "type": "SYMBOL", "name": "p{i}" }},
+                               {{ "type": "SYMBOL", "name": "shared" }},
+                               {{ "type": "STRING", "value": "t{i}" }}
+                           ]
+                       }}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+
+    let grammar_json = format!(
+        r#"{{
+            "name": "high_version_count_shared_merge",
+            "extras": [{{ "type": "PATTERN", "value": "\\s" }}],
+            "conflicts": [[{prefix_conflicts}]],
+            "rules": {{
+                "source_file": {{ "type": "CHOICE", "members": [{branch_choices}] }},
+                "shared": {{
+                    "type": "SEQ",
+                    "members": [
+                        {{ "type": "STRING", "value": "(" }},
+                        {{ "type": "REPEAT1", "content": {{ "type": "STRING", "value": "y" }} }},
+                        {{ "type": "STRING", "value": ")" }}
+                    ]
+                }},
+                {branch_rules}
+            }}
+        }}"#
+    );
+
+    let (parser_name, parser_code) = generate_parser(&grammar_json).unwrap();
+    let language = get_test_language(&parser_name, &parser_code, None);
+
+    allocations::record(|| {
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+
+        for i in 0..BRANCHES {
+            let tree = parser.parse(format!("x ( y y ) t{i}"), None).unwrap();
+            assert!(!tree.root_node().has_error());
+            assert_eq!(
+                tree.root_node().to_sexp(),
+                format!("(source_file (b{i} (p{i}) (shared)))")
+            );
+        }
+    });
+}

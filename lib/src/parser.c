@@ -45,6 +45,7 @@
 #define TREE_NAME(tree) SYM_NAME(ts_subtree_symbol(tree))
 
 static const uint32_t MAX_VERSION_COUNT = 6;
+static const uint32_t MAX_ACTIVE_VERSION_COUNT = 16;
 static const uint32_t MAX_VERSION_COUNT_OVERFLOW = 4;
 static const uint32_t MAX_SUMMARY_DEPTH = 16;
 static const uint32_t MAX_COST_DIFFERENCE = 18 * ERROR_COST_PER_SKIPPED_TREE;
@@ -1069,7 +1070,8 @@ static StackVersion ts_parser__reduce(
   uint32_t count,
   int32_t dynamic_precedence,
   uint16_t production_id,
-  bool is_fragile
+  bool is_fragile,
+  uint32_t max_version_count
 ) {
   uint32_t initial_version_count = ts_stack_version_count(self->stack);
   // A tree that a version already finished competes with the versions left until they finish.
@@ -1096,18 +1098,21 @@ static StackVersion ts_parser__reduce(
     // will all be sorted and truncated at the end of the outer parsing loop.
     // Allow the maximum version count to be temporarily exceeded, but only
     // by a limited threshold.
-    if (slice_version > MAX_VERSION_COUNT + MAX_VERSION_COUNT_OVERFLOW + halted_version_count) {
-      ts_stack_remove_version(self->stack, slice_version);
-      ts_subtree_array_delete(&self->tree_pool, &slice.subtrees);
-      removed_version_count++;
-      while (i + 1 < pop.size) {
-        LOG("aborting reduce with too many versions")
-        StackSlice next_slice = *array_get(&pop, i + 1);
-        if (next_slice.version != slice.version) break;
-        ts_subtree_array_delete(&self->tree_pool, &next_slice.subtrees);
-        i++;
+    if (TS_UNLIKELY(slice_version > MAX_VERSION_COUNT + MAX_VERSION_COUNT_OVERFLOW + halted_version_count)) {
+      uint32_t limit = top_state == ERROR_STATE ? MAX_VERSION_COUNT : max_version_count;
+      if (slice_version > limit + MAX_VERSION_COUNT_OVERFLOW + halted_version_count) {
+        ts_stack_remove_version(self->stack, slice_version);
+        ts_subtree_array_delete(&self->tree_pool, &slice.subtrees);
+        removed_version_count++;
+        while (i + 1 < pop.size) {
+          LOG("aborting reduce with too many versions");
+          StackSlice next_slice = *array_get(&pop, i + 1);
+          if (next_slice.version != slice.version) break;
+          ts_subtree_array_delete(&self->tree_pool, &next_slice.subtrees);
+          i++;
+        }
+        continue;
       }
-      continue;
     }
 
     // Extra tokens on top of the stack should not be included in this new parent
@@ -1345,7 +1350,7 @@ static bool ts_parser__do_all_potential_reductions(
       reduction_version = ts_parser__reduce(
         self, version, action.symbol, action.count,
         action.dynamic_precedence, action.production_id,
-        true
+        true, MAX_VERSION_COUNT
       );
     }
 
@@ -1890,7 +1895,7 @@ static bool ts_parser__advance(
           StackVersion reduction_version = ts_parser__reduce(
             self, version, action.reduce.symbol, action.reduce.child_count,
             action.reduce.dynamic_precedence, action.reduce.production_id,
-            is_fragile
+            is_fragile, MAX_ACTIVE_VERSION_COUNT
           );
           did_reduce = true;
           if (reduction_version != STACK_VERSION_NONE) {
@@ -2105,12 +2110,23 @@ static TS_NOINLINE uint32_t ts_parser__condense_stack_multi(TSParser *self) {
     }
   }
 
-  // Enforce a hard upper bound on the number of stack versions by
-  // discarding the least promising versions.
+  // Enforce a hard upper bound on the number of stack versions by discarding the least promising
+  // versions. Healthy versions tied at the minimum error cost get a higher cap than error recovery
+  // candidates.
   uint32_t version_count = ts_stack_version_count(self->stack);
   while (version_count > MAX_VERSION_COUNT) {
+    StackVersion last = version_count - 1;
+    ErrorStatus last_status = last < CONDENSE_STATUS_CACHE_SIZE
+      ? statuses[last]
+      : ts_parser__version_status(self, last);
+    if (
+      version_count <= MAX_ACTIVE_VERSION_COUNT &&
+      !last_status.is_in_error &&
+      last_status.cost == min_error_cost
+    ) break;
+    LOG("drop_version version:%u count:%u", last, version_count);
+    ts_stack_remove_version(self->stack, last);
     version_count--;
-    ts_stack_remove_version(self->stack, version_count);
     made_changes = true;
   }
 
